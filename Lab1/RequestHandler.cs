@@ -1,34 +1,35 @@
 ﻿using Microsoft.Extensions.Configuration;
 using Newtonsoft.Json.Linq;
-using System;
 using System.Collections.Concurrent;
-using System.Collections.Generic;
-using System.Linq;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Headers;
-using System.Text;
 using System.Text.RegularExpressions;
-using System.Threading.Tasks;
-using static System.Net.WebRequestMethods;
 
 namespace Projekat1
 {
 
-    internal static class RequestHandler
+    internal class RequestHandler
     {
-        private static readonly HttpClient client = new HttpClient();
-        private static string token;
-        private static string user;
+        private readonly HttpClient client;
+        private string token;
+        private string user;
 
-        private static readonly Queue<HttpListenerContext> requestQueue = new Queue<HttpListenerContext>();
-        private static readonly object lockQueue = new object();
+        private readonly Cache cache;
+        private readonly ConcurrentDictionary<string, object> lockCache;
 
-        private static readonly Cache cache = new Cache();
-        private static readonly ConcurrentDictionary<string, object> lockCache = new();
+        private readonly ConcurrentDictionary<int, Task> activeTasks;
 
-        private static SemaphoreSlim semaphore;
-
-        public static void LoadToken()
+        public RequestHandler(int concurrentLimit)
+        {
+            ThreadPool.SetMaxThreads(concurrentLimit, concurrentLimit);
+            LoadToken();
+            client = new HttpClient();
+            cache = new Cache();
+            lockCache = new ConcurrentDictionary<string, object>();
+            activeTasks = new ConcurrentDictionary<int, Task>();
+        }
+        private void LoadToken()
         {
             IConfigurationRoot secrets = new ConfigurationBuilder()
                 .AddUserSecrets<Program>()
@@ -44,28 +45,26 @@ namespace Projekat1
             token = secrets["github_token"];
             user = secrets["user-agent"];
         }
-        public static void SetMaxConcurrentCount(int count)
+        public void StopAndWaitCompletion()
         {
-            semaphore = new SemaphoreSlim(count);
+            cache.Stop();
+            Task.WaitAll(activeTasks.Values);
         }
-        public static void Enqueue(HttpListenerContext context)
+        public void Enqueue(HttpListenerContext context)
         {
-            lock (lockQueue)
-            {
-                requestQueue.Enqueue(context);
-            }
-
-            ThreadPool.QueueUserWorkItem(handleRequest);
+            var task = Task.Run(() => handleRequest(context));
+            activeTasks.TryAdd(task.Id, task);
+            task.ContinueWith(_ => activeTasks.TryRemove(task.Id, out _));
         }
 
-        private static void handleRequest(object? state)
+        private void handleRequest(object? state)
         {
-            semaphore.Wait();
-            HttpListenerContext context;
-            lock (lockQueue)
+            if (state == null)
             {
-                context = requestQueue.Dequeue();
+                throw new ArgumentNullException("state");
             }
+
+            var context = (HttpListenerContext)state;
 
             HttpListenerRequest request = context.Request;
             HttpListenerResponse response = context.Response;
@@ -73,7 +72,6 @@ namespace Projekat1
 
             if (!CheckRequest(request, response))
             {
-                semaphore.Release();
                 return;
             }
 
@@ -84,10 +82,8 @@ namespace Projekat1
                 //Cache hit
                 Console.WriteLine("Cache Hit on " + repo);
                 Respond(response, HttpStatusCode.OK, data.ToString());
-                semaphore.Release();
                 return;
             }
-
             //Cache miss
             lock (lockCache.GetOrAdd(repo, new object()))
             {
@@ -98,7 +94,6 @@ namespace Projekat1
                     // Cache hit
                     Console.WriteLine("Cache hit on " + repo + " prevented stampede");
                     Respond(response, HttpStatusCode.OK, data.ToString());
-                    semaphore.Release();
                     return;
                 }
                 Console.WriteLine("Cache miss on " + repo);
@@ -125,7 +120,6 @@ namespace Projekat1
                     if (e.StatusCode == HttpStatusCode.NotFound)
                     {
                         Respond(response, HttpStatusCode.NotFound, "Repo doesn't exist");
-                        semaphore.Release();
                         return;
                     }
                 }
@@ -133,18 +127,16 @@ namespace Projekat1
                 {
                     Console.WriteLine(e.Message);
                     Respond(response, HttpStatusCode.InternalServerError);
-                    semaphore.Release();
                     return;
                 }
 
             }
 
             Respond(response, HttpStatusCode.OK, data.ToString());
-            semaphore.Release();
             return;
         }
 
-        private static JArray GithubRequest(string repo)
+        private JArray GithubRequest(string repo)
         {
             string url = "https://api.github.com/repos/" + repo + "/stats/contributors";
             using var request = new HttpRequestMessage(HttpMethod.Get, url);
@@ -154,8 +146,10 @@ namespace Projekat1
             request.Headers.Add("X-GitHub-Api-Version", "2026-03-10");
 
             Console.WriteLine("Sent request to github " + repo);
+            Stopwatch sw = Stopwatch.StartNew();
             using var response = client.Send(request);
-            Console.WriteLine("Got response " + repo);
+            sw.Stop();
+            Console.WriteLine("Got response " + repo + " in " + sw.Elapsed.TotalSeconds + "s");
             response.EnsureSuccessStatusCode();
 
             string content = response.Content.ReadAsStringAsync().Result;
@@ -165,7 +159,7 @@ namespace Projekat1
             JArray json = JArray.Parse(content);
             return json;
         }
-        private static bool CheckRequest(HttpListenerRequest request, HttpListenerResponse response)
+        private bool CheckRequest(HttpListenerRequest request, HttpListenerResponse response)
         {
             if (!request.HttpMethod.Equals("GET"))
             {
@@ -197,7 +191,7 @@ namespace Projekat1
             return true;
         }
 
-        private static void Respond(HttpListenerResponse response, HttpStatusCode statusCode, string? msg = null)
+        private void Respond(HttpListenerResponse response, HttpStatusCode statusCode, string? msg = null)
         {
             response.StatusCode = (int)statusCode;
             Stream output = response.OutputStream;

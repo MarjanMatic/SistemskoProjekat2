@@ -11,7 +11,9 @@ namespace Projekat1
     internal class Server
     {
         private readonly HttpListener listener;
-        public Server(string[] prefixes)
+        private readonly RequestHandler handler;
+        private bool running;
+        public Server(string[] prefixes, RequestHandler handler)
         {
             if (!HttpListener.IsSupported)
                 throw new PlatformNotSupportedException("Http listener is not supported on this system");
@@ -20,23 +22,31 @@ namespace Projekat1
                 throw new ArgumentException("prefixes");
 
             listener = new HttpListener();
-            foreach(string prefix in prefixes)
+            foreach (string prefix in prefixes)
                 listener.Prefixes.Add(prefix);
+
+            this.handler = handler;
         }
 
-        public void Start() {
+        public async void Start() {
             if (listener.IsListening)
                 throw new InvalidOperationException("Server has already been started");
 
+            running = true;
             listener.Start();
             Console.WriteLine("Listening");
 
-            while (listener.IsListening)
+            while (running)
             {
                 try
                 {
                     HttpListenerContext context = listener.GetContext();
-                    RequestHandler.Enqueue(context);
+                    if (!running)
+                    {
+                        context.Response.Close();
+                        break;
+                    }
+                    handler.Enqueue(context);
                 }
                 catch (Exception ex)
                 {
@@ -46,12 +56,15 @@ namespace Projekat1
                     Console.WriteLine(ex.ToString());
                 }
             }
+            handler.StopAndWaitCompletion();
         }
 
         public void Stop()
         {
-            listener.Stop();
             Console.WriteLine("Stopping");
+            running = false;
+            handler.StopAndWaitCompletion();
+            listener.Stop();
         }
     }
 }

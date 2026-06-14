@@ -1,10 +1,9 @@
 ﻿using Projekat1;
 
-RequestHandler.LoadToken();
-RequestHandler.SetMaxConcurrentCount(8);
-var server = new Server(["http://localhost:8081/"]);
+var handler = new RequestHandler(10);
+var server = new Server(["http://localhost:8081/"], handler);
 
-new Thread(stopOnKeypress).Start();
+var task = Task.Factory.StartNew(() => stopOnKeypress(), TaskCreationOptions.LongRunning);
 server.Start();
 
 void stopOnKeypress()
