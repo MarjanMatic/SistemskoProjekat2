@@ -24,7 +24,9 @@ namespace Projekat1
         private static readonly object lockQueue = new object();
 
         private static readonly Cache cache = new Cache();
-        private static readonly object lockCache = new object();
+        private static readonly ConcurrentDictionary<string, object> lockCache = new();
+
+        private static SemaphoreSlim semaphore;
 
         public static void LoadToken()
         {
@@ -44,8 +46,7 @@ namespace Projekat1
         }
         public static void SetMaxConcurrentCount(int count)
         {
-            if (ThreadPool.SetMaxThreads(count, count) == false)
-                throw new Exception("Couldn't set max threads");
+            semaphore = new SemaphoreSlim(count);
         }
         public static void Enqueue(HttpListenerContext context)
         {
@@ -59,6 +60,7 @@ namespace Projekat1
 
         private static void handleRequest(object? state)
         {
+            semaphore.Wait();
             HttpListenerContext context;
             lock (lockQueue)
             {
@@ -67,9 +69,13 @@ namespace Projekat1
 
             HttpListenerRequest request = context.Request;
             HttpListenerResponse response = context.Response;
+            Console.WriteLine("Request " + request.QueryString["repo"]);
 
             if (!CheckRequest(request, response))
+            {
+                semaphore.Release();
                 return;
+            }
 
             string repo = request.QueryString["repo"];
             JObject data = cache.get(repo);
@@ -78,18 +84,21 @@ namespace Projekat1
                 //Cache hit
                 Console.WriteLine("Cache Hit on " + repo);
                 Respond(response, HttpStatusCode.OK, data.ToString());
+                semaphore.Release();
                 return;
             }
 
             //Cache miss
-            lock (lockCache)
+            lock (lockCache.GetOrAdd(repo, new object()))
             {
-                // Check again, maybe it was updated
+                // Check again
                 data = cache.get(repo);
                 if (data != null)
                 {
+                    // Cache hit
                     Console.WriteLine("Cache hit on " + repo + " prevented stampede");
                     Respond(response, HttpStatusCode.OK, data.ToString());
+                    semaphore.Release();
                     return;
                 }
                 Console.WriteLine("Cache miss on " + repo);
@@ -116,6 +125,7 @@ namespace Projekat1
                     if (e.StatusCode == HttpStatusCode.NotFound)
                     {
                         Respond(response, HttpStatusCode.NotFound, "Repo doesn't exist");
+                        semaphore.Release();
                         return;
                     }
                 }
@@ -123,12 +133,14 @@ namespace Projekat1
                 {
                     Console.WriteLine(e.Message);
                     Respond(response, HttpStatusCode.InternalServerError);
+                    semaphore.Release();
                     return;
                 }
 
             }
 
             Respond(response, HttpStatusCode.OK, data.ToString());
+            semaphore.Release();
             return;
         }
 
@@ -141,11 +153,12 @@ namespace Projekat1
             request.Headers.Add("User-Agent", user);
             request.Headers.Add("X-GitHub-Api-Version", "2026-03-10");
 
-            using var response = client.SendAsync(request).Result;
+            Console.WriteLine("Sent request to github " + repo);
+            using var response = client.Send(request);
+            Console.WriteLine("Got response " + repo);
             response.EnsureSuccessStatusCode();
 
             string content = response.Content.ReadAsStringAsync().Result;
-            Console.WriteLine(content);
             if (content.Equals("{}"))
                 return new JArray();
 

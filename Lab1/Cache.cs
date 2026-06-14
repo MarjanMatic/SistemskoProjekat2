@@ -18,7 +18,7 @@ namespace Projekat1
     {
 
         private readonly ConcurrentDictionary<string, CacheEntry> cache;
-        private const int CACHE_TIMELIMIT_SECONDS = 60;
+        private const int CACHE_TIMELIMIT_SECONDS = 30;
 
         public Cache()
         {
